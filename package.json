@@ -1,0 +1,11 @@
+{
+  "name": "q-cracker",
+  "private": true,
+  "scripts": {
+    "dev": "concurrently -n \"API,WEB\" -c \"cyan,magenta\" \"backend\\.venv\\Scripts\\uvicorn app.main:app --app-dir backend --reload --port 8000\" \"npm --prefix frontend run dev\"",
+    "test:quantum": "backend\\.venv\\Scripts\\pytest backend/tests"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  }
+}
