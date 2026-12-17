@@ -45,7 +45,6 @@ export default function QuantumCrackerPage() {
   const stageRef = useRef<HTMLElement | null>(null);
 
   const {
-    wsStatus,
     health,
     frames: allFrames,
     currentFrame,
@@ -136,7 +135,7 @@ export default function QuantumCrackerPage() {
       const nextPw = password.length > 2 && charset === "PIN" ? "42" : password;
       if (nextPw !== password) setPassword(nextPw);
       const tooWide = isNoisy && errorScale > 0 && simulatedQubits(nextPw, charset) > maxNoisyQubits;
-      if (!passwordError(nextPw, charset) && !tooWide) launch(mode, nextPw);
+      if (!passwordError(nextPw, charset) && !capError && !tooWide) launch(mode, nextPw, parsedMax);
     }
   };
 
@@ -157,9 +156,7 @@ export default function QuantumCrackerPage() {
       run.errorScale !== errorScale ||
       run.maxIterations !== parsedMax);
 
-  // Health is only read once on load, so a failed socket must override it.
-  const connected =
-    wsStatus === "open" || (health !== null && !(wsStatus === "closed" && error !== null));
+  const connected = health !== null;
 
   return (
     <div className="flex min-h-screen flex-col">
@@ -232,6 +229,7 @@ export default function QuantumCrackerPage() {
               frame={frame}
               charset={runCharset}
               isRunning={isRunning}
+              interrupted={error !== null}
               totalIterations={totalIterations}
               expectedClassical={2 ** qubits / 2}
               expectedQuantum={previewOptimal}
@@ -260,6 +258,7 @@ export default function QuantumCrackerPage() {
               frame={frame}
               peakProbability={peakProbability}
               isRunning={isRunning}
+              interrupted={error !== null}
               profileLabel={NOISE_OPTIONS.find((n) => n.value === noiseProfile)?.label ?? ""}
               isNoisy={isNoisy}
               errorScale={errorScale}

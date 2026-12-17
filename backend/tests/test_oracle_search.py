@@ -8,12 +8,14 @@ finds the preimage on its own.
 from __future__ import annotations
 
 import inspect
+from collections import Counter
 
 import numpy as np
 import pytest
 
 from app.quantum.cipher import permute
 from app.quantum.grover_engine import (
+    SimulationCancelled,
     build_oracle,
     measure_at,
     run_grover_simulation,
@@ -185,3 +187,47 @@ def test_readout_error_reaches_the_measurement():
     model = build_noise_model(NoiseProfile.NISQ_SUPERCONDUCTING, 1.0)
     assert model is not None
     assert "measure" in model.noise_instructions
+
+
+class _CancelAtCheck:
+    """Stands in for the cancel event, and reads as set from the nth check on."""
+
+    def __init__(self, nth: int) -> None:
+        self.nth = nth
+        self.checks = 0
+
+    def is_set(self) -> bool:
+        self.checks += 1
+        return self.checks >= self.nth
+
+
+def test_cancel_stops_the_search_between_chunks():
+    digest, n = permute(42, 8), 8
+    streamed: list = []
+    with pytest.raises(SimulationCancelled):
+        run_grover_simulation(
+            digest, n, 40, NoiseProfile.IDEAL, chunk_size=5,
+            on_chunk=streamed.append, cancel=_CancelAtCheck(3),
+        )
+    assert [chunk[-1].iteration for chunk in streamed] == [5, 10]
+
+
+def test_cancel_stops_a_measurement_between_chunks():
+    cancel = _CancelAtCheck(3)
+    with pytest.raises(SimulationCancelled):
+        measure_at(permute(42, 8), 8, 40, NoiseProfile.IDEAL, chunk_size=5, cancel=cancel)
+    assert cancel.checks == 3
+
+
+def test_chunked_measurement_matches_a_single_pass():
+    """Splitting the circuit must not change the statistics, readout error included."""
+    secret, n, shots = 7, 4, 20_000
+    digest = permute(secret, n)
+    profile, scale = NoiseProfile.NISQ_SUPERCONDUCTING, 0.1
+
+    chunked = Counter(measure_at(digest, n, 3, profile, scale, shots, chunk_size=1))
+    whole = Counter(measure_at(digest, n, 3, profile, scale, shots, chunk_size=10_000))
+
+    assert chunked.total() == whole.total() == shots
+    distance = sum(abs(chunked[k] - whole[k]) for k in chunked | whole) / (2 * shots)
+    assert distance < 0.05  # sampling alone gives about 0.01

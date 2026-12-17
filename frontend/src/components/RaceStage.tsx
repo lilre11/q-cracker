@@ -5,6 +5,8 @@ interface RaceStageProps {
   frame: CrackFrame | null;
   charset: CharsetMode;
   isRunning: boolean;
+  /** The run ended because of an error rather than the Stop button. */
+  interrupted: boolean;
   /** Iterations this run will perform. */
   totalIterations: number;
   /** Cost preview for the current settings, shown before the first frame. */
@@ -20,6 +22,7 @@ function headline({
   frame,
   charset,
   isRunning,
+  interrupted,
   totalIterations,
   expectedClassical,
   expectedQuantum,
@@ -51,7 +54,7 @@ function headline({
   }
   if (!frame.is_final) {
     return {
-      title: `Stopped at iteration ${formatCount(frame.iteration)} of ${formatCount(totalIterations)}`,
+      title: `${interrupted ? "Interrupted" : "Stopped"} at iteration ${formatCount(frame.iteration)} of ${formatCount(totalIterations)}`,
       detail: `The chance of measuring the secret had reached ${chance}.`,
     };
   }

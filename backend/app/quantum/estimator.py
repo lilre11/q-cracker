@@ -95,8 +95,13 @@ def estimate_circuit_metrics(
     single_step_circuit: QuantumCircuit,
     encoded: EncodedPassword,
     simulation_wall_time_ms: float,
+    simulated_iterations: int,
 ) -> TranspiledCircuitMetrics:
-    """Transpile one Grover iteration onto 27-qubit heavy-hex and estimate resources."""
+    """Transpile one Grover iteration onto 27-qubit heavy-hex and estimate resources.
+
+    ``simulated_iterations`` is how many iterations ``simulation_wall_time_ms`` covers,
+    which is not always k_opt: a run can be cut short or over-rotated.
+    """
     transpiled = transpile(
         single_step_circuit,
         coupling_map=_HEAVY_HEX_27,
@@ -125,13 +130,13 @@ def estimate_circuit_metrics(
     width_ratio = full_n / max(1, encoded.num_qubits)
     log10_depth = math.log10(max(1, depth) * max(1.0, width_ratio)) + log10_iters
 
-    # Classical statevector simulation costs O(2^n) per gate, so simulating the
-    # full-length attack scales by 2^(full_n - n) on top of the iteration ratio.
+    # Classical statevector simulation costs O(2^n) per gate, so one iteration of the
+    # full-length attack costs 2^(full_n - n) measured iterations, repeated k_opt times.
     measured_seconds = max(simulation_wall_time_ms, 1e-6) / 1000.0
     log10_wall = (
-        math.log10(measured_seconds)
+        math.log10(measured_seconds / max(1, simulated_iterations))
         + (full_n - encoded.num_qubits) * _LOG10_2
-        + (log10_iters - log10_optimal_iterations(encoded.num_qubits))
+        + log10_iters
     )
 
     return TranspiledCircuitMetrics(

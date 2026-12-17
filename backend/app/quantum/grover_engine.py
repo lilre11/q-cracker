@@ -12,6 +12,7 @@ copies, and long runs are executed in chunks whose final state is carried into t
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -28,6 +29,10 @@ from app.quantum.noise_models import (
     noise_supported,
     select_simulation_method,
 )
+
+
+class SimulationCancelled(Exception):
+    """Raised when a caller's cancel event stops a simulation before it finishes."""
 
 
 @dataclass(frozen=True)
@@ -117,6 +122,7 @@ def run_grover_simulation(
     chunk_size: int = 10,
     on_chunk: Callable[[list[GroverIterationResult]], None] | None = None,
     score_index: int | None = None,
+    cancel: threading.Event | None = None,
 ) -> GroverRunResult:
     """Run Grover preimage search for ``digest`` and snapshot every iteration.
 
@@ -126,6 +132,9 @@ def run_grover_simulation(
 
     ``on_chunk`` is invoked after each simulated chunk with that chunk's new frames, so a
     caller can stream results while the run continues.
+
+    Setting ``cancel`` from another thread makes the run raise
+    :class:`SimulationCancelled` before its next chunk.
     """
     max_iters = max(0, max_iterations)
     method, step_for_sim, noise_model = _prepare_step(
@@ -142,6 +151,7 @@ def run_grover_simulation(
         step_for_sim=step_for_sim,
         noise_model=noise_model,
         chunk_size=chunk_size,
+        cancel=cancel,
     ):
         new_frames = [
             _build_frame(iteration, probs, num_qubits, top_k, score_index)
@@ -171,26 +181,47 @@ def measure_at(
     noise_profile: NoiseProfile | str = NoiseProfile.IDEAL,
     error_scale: float = 1.0,
     shots: int = 1,
+    cancel: threading.Event | None = None,
+    chunk_size: int = 10,
 ) -> list[str]:
     """Measure the register after ``iteration`` Grover steps and return the outcomes.
 
     One bitstring per shot, most significant qubit first, matching the basis-state
     ordering used by :class:`BasisStateProb`.  Readout error in the noise model shows up
     here and only here.
+
+    The steps run in chunks, like :func:`run_grover_simulation`, so that ``cancel`` can
+    stop a long measurement.  Only the last chunk is measured.
     """
     method, step_for_sim, noise_model = _prepare_step(
         digest, num_qubits, noise_profile, error_scale
     )
 
-    qc = QuantumCircuit(num_qubits)
-    qc.h(range(num_qubits))
-    for _ in range(max(0, iteration)):
-        qc.compose(step_for_sim, inplace=True)
-    qc.measure_all()
-
     sim = AerSimulator(method=method, noise_model=noise_model)
-    result = sim.run(qc, shots=max(1, shots), memory=True).result()
-    return list(result.get_memory())
+    state = None
+    remaining = max(0, iteration)
+
+    while True:
+        _raise_if_cancelled(cancel)
+        steps = min(max(1, chunk_size), remaining)
+        qc = _seeded_circuit(num_qubits, method, state)
+        for _ in range(steps):
+            qc.compose(step_for_sim, inplace=True)
+        remaining -= steps
+
+        if remaining == 0:
+            qc.measure_all()
+            result = sim.run(qc, shots=max(1, shots), memory=True).result()
+            return list(result.get_memory())
+
+        _save_carry(qc, method)
+        state = _renormalise_carry(sim.run(qc, shots=1).result().data(0)["carry"], method)
+
+
+def _raise_if_cancelled(cancel: threading.Event | None) -> None:
+    """Stop the calling simulation if its caller no longer wants the result."""
+    if cancel is not None and cancel.is_set():
+        raise SimulationCancelled
 
 
 def _multi_controlled_z(qc: QuantumCircuit, num_qubits: int) -> None:
@@ -229,6 +260,26 @@ def _prepare_step(
     return method, step_for_sim, noise_model
 
 
+def _seeded_circuit(num_qubits: int, method: str, state: np.ndarray | None) -> QuantumCircuit:
+    """Start a chunk from the carried ``state``, or from the uniform superposition."""
+    qc = QuantumCircuit(num_qubits)
+    if state is None:
+        qc.h(range(num_qubits))
+    elif method == "density_matrix":
+        qc.set_density_matrix(state)
+    else:
+        qc.set_statevector(state)
+    return qc
+
+
+def _save_carry(qc: QuantumCircuit, method: str) -> None:
+    """Save the simulator state as ``carry``, to seed the next chunk."""
+    if method == "density_matrix":
+        qc.save_density_matrix(label="carry")
+    else:
+        qc.save_statevector(label="carry")
+
+
 def _renormalise_carry(state: object, method: str) -> np.ndarray:
     """Restore exact normalisation of a state carried between chunks.
 
@@ -259,6 +310,7 @@ def _probability_chunks(
     step_for_sim: QuantumCircuit,
     noise_model: object | None,
     chunk_size: int,
+    cancel: threading.Event | None,
 ) -> Iterator[list[tuple[int, np.ndarray]]]:
     """Yield ``(iteration, probabilities)`` pairs, one list per simulated chunk.
 
@@ -271,14 +323,9 @@ def _probability_chunks(
     done = 0
 
     while True:
+        _raise_if_cancelled(cancel)
         steps = min(size_limit, max_iterations - done)
-        qc = QuantumCircuit(num_qubits)
-        if state is None:
-            qc.h(range(num_qubits))
-        elif method == "density_matrix":
-            qc.set_density_matrix(state)
-        else:
-            qc.set_statevector(state)
+        qc = _seeded_circuit(num_qubits, method, state)
 
         labels: list[tuple[int, str]] = []
         if done == 0:
@@ -292,10 +339,7 @@ def _probability_chunks(
 
         more_to_come = done + steps < max_iterations
         if more_to_come:
-            if method == "density_matrix":
-                qc.save_density_matrix(label="carry")
-            else:
-                qc.save_statevector(label="carry")
+            _save_carry(qc, method)
 
         data = sim.run(qc, shots=1).result().data(0)
         yield [(k, np.asarray(data[label], dtype=np.float64)) for k, label in labels]

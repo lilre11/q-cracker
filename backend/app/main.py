@@ -12,9 +12,13 @@ P(target)) and to decide whether a measurement outcome was correct.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import random
+import threading
 from collections import Counter
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
 
 import qiskit_aer
@@ -57,13 +61,22 @@ from app.schemas import (
 load_dotenv()
 
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000")
+# Shared by the CORS middleware and the WebSocket handshake, which CORS does not cover.
+ALLOWED_ORIGINS = [FRONTEND_URL, "http://localhost:3000", "http://127.0.0.1:3000"]
 MAX_TOTAL_ITERATIONS = 400
+MAX_CONCURRENT_SIMULATIONS = 2
+
+# One thread per slot. Extra simulations wait for a thread, and a slot only frees
+# once its thread has really finished, even if the request behind it is long gone.
+_simulation_pool = ThreadPoolExecutor(
+    max_workers=MAX_CONCURRENT_SIMULATIONS, thread_name_prefix="simulation"
+)
 
 app = FastAPI(title="Quantum Cracker API", version="0.2.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[FRONTEND_URL, "http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -150,6 +163,26 @@ def _build_frame(
     )
 
 
+def _submit_simulation(func: Callable[..., Any], *args: Any) -> asyncio.Future[Any]:
+    """Run ``func`` on a simulation slot, waiting for one if all are busy.
+
+    Cancelling the future gives up a place in the queue, but cannot stop a thread that
+    has started: set the cancel event passed to ``func`` for that.
+    """
+    future = asyncio.get_running_loop().run_in_executor(_simulation_pool, func, *args)
+    # Nobody awaits an abandoned run, so mark its exception as seen here.
+    future.add_done_callback(lambda f: f.cancelled() or f.exception())
+    return future
+
+
+async def _send_json(websocket: WebSocket, payload: dict[str, Any]) -> None:
+    """Send one message, reporting a socket that is already closed as a disconnect."""
+    try:
+        await websocket.send_json(payload)
+    except RuntimeError as exc:
+        raise WebSocketDisconnect(code=1006) from exc
+
+
 async def _handle_crack(websocket: WebSocket, raw_payload: dict[str, Any]) -> None:
     """Run one attack and stream a frame per Grover iteration."""
     req = CrackRequest.model_validate(raw_payload)
@@ -159,7 +192,7 @@ async def _handle_crack(websocket: WebSocket, raw_payload: dict[str, Any]) -> No
     if profile != NoiseProfile.IDEAL:
         supported, reason = noise_supported(encoded.num_qubits, profile)
         if not supported:
-            await websocket.send_json({"error": reason, "is_final": True})
+            await _send_json(websocket, {"error": reason, "is_final": True})
             return
 
     # The referee hashes the secret, then forgets it as far as the engine is
@@ -186,19 +219,19 @@ async def _handle_crack(websocket: WebSocket, raw_payload: dict[str, Any]) -> No
         # Called from the simulator thread.
         loop.call_soon_threadsafe(queue.put_nowait, frames)
 
-    run_task = asyncio.create_task(
-        asyncio.to_thread(
-            run_grover_simulation,
-            digest,
-            encoded.num_qubits,
-            max_iters,
-            profile,
-            req.error_scale,
-            8,
-            _chunk_size_for(encoded.num_qubits),
-            on_chunk,
-            secret_index,  # referee-side scoring only
-        )
+    cancel = threading.Event()
+    run_task = _submit_simulation(
+        run_grover_simulation,
+        digest,
+        encoded.num_qubits,
+        max_iters,
+        profile,
+        req.error_scale,
+        8,
+        _chunk_size_for(encoded.num_qubits),
+        on_chunk,
+        secret_index,  # referee-side scoring only
+        cancel,
     )
 
     emitted = 0
@@ -213,7 +246,8 @@ async def _handle_crack(websocket: WebSocket, raw_payload: dict[str, Any]) -> No
         # The classical attacker is charged one real hash query per Grover
         # iteration, so both sides spend the same currency.
         classical = attacker.advance(1) if iter_res.iteration > 0 else attacker.state()
-        await websocket.send_json(
+        await _send_json(
+            websocket,
             _build_frame(
                 iter_res,
                 encoded,
@@ -252,9 +286,11 @@ async def _handle_crack(websocket: WebSocket, raw_payload: dict[str, Any]) -> No
         result = await run_task
         while not queue.empty():
             await drain(queue.get_nowait())
-    except WebSocketDisconnect:
+    finally:
+        # However this ends, the simulator must not outlive the request.
+        cancel.set()
         run_task.cancel()
-        raise
+        get_task.cancel()
 
     # Fallback: if the engine streamed nothing, replay the completed run.
     if emitted == 0 and final_iter is None:
@@ -265,6 +301,7 @@ async def _handle_crack(websocket: WebSocket, raw_payload: dict[str, Any]) -> No
         result.single_step_circuit,
         encoded,
         result.simulation_wall_time_ms,
+        result.oracle_queries,
     )
     metrics = CircuitMetricsSchema(
         num_qubits=metrics_raw.num_qubits,
@@ -303,26 +340,32 @@ async def _handle_measure(websocket: WebSocket, raw_payload: dict[str, Any]) -> 
     if profile != NoiseProfile.IDEAL:
         supported, reason = noise_supported(encoded.num_qubits, profile)
         if not supported:
-            await websocket.send_json({"error": reason, "is_final": True})
+            await _send_json(websocket, {"error": reason, "is_final": True})
             return
 
     secret_index = int(encoded.target_bitstring, 2)
     digest = permute(secret_index, encoded.num_qubits)
 
-    outcomes = await asyncio.to_thread(
-        measure_at,
-        digest,
-        encoded.num_qubits,
-        min(req.iteration, MAX_TOTAL_ITERATIONS),
-        profile,
-        req.error_scale,
-        req.shots,
-    )
+    cancel = threading.Event()
+    try:
+        outcomes = await _submit_simulation(
+            measure_at,
+            digest,
+            encoded.num_qubits,
+            min(req.iteration, MAX_TOTAL_ITERATIONS),
+            profile,
+            req.error_scale,
+            req.shots,
+            cancel,
+        )
+    finally:
+        cancel.set()
     hits = sum(1 for o in outcomes if o == encoded.target_bitstring)
     sampled = outcomes[0]
     counts = Counter(outcomes)
 
-    await websocket.send_json(
+    await _send_json(
+        websocket,
         MeasureResponse(
             iteration=req.iteration,
             optimal_iteration=encoded.optimal_iterations,
@@ -342,19 +385,52 @@ async def _handle_measure(websocket: WebSocket, raw_payload: dict[str, Any]) -> 
     )
 
 
+async def _read_messages(websocket: WebSocket, messages: asyncio.Queue[Any]) -> None:
+    """Queue incoming messages, returning as soon as the client disconnects."""
+    while True:
+        message = await websocket.receive()
+        if message["type"] == "websocket.disconnect":
+            return
+        messages.put_nowait(message)
+
+
+async def _serve_requests(websocket: WebSocket, messages: asyncio.Queue[Any]) -> None:
+    """Handle queued requests one at a time, in the order they arrived."""
+    while True:
+        raw_payload = json.loads((await messages.get())["text"])
+        try:
+            if raw_payload.get("action") == "measure":
+                await _handle_measure(websocket, raw_payload)
+            else:
+                await _handle_crack(websocket, raw_payload)
+        except (ValidationError, ValueError) as exc:
+            await _send_json(websocket, {"error": str(exc), "is_final": True})
+
+
 @app.websocket("/ws/crack")
 async def ws_crack(websocket: WebSocket) -> None:
     """Accept attack and measurement requests on one socket."""
-    await websocket.accept()
-    try:
-        while True:
-            raw_payload = await websocket.receive_json()
-            try:
-                if raw_payload.get("action") == "measure":
-                    await _handle_measure(websocket, raw_payload)
-                else:
-                    await _handle_crack(websocket, raw_payload)
-            except (ValidationError, ValueError) as exc:
-                await websocket.send_json({"error": str(exc), "is_final": True})
-    except WebSocketDisconnect:
+    # Browsers always send Origin and let any site open a WebSocket, so the server has
+    # to refuse foreign ones. Only non-browser clients omit the header.
+    origin = websocket.headers.get("origin")
+    if origin is not None and origin not in ALLOWED_ORIGINS:
+        await websocket.close(code=1008)
         return
+
+    await websocket.accept()
+    messages: asyncio.Queue[Any] = asyncio.Queue()
+    # A disconnect is only visible to a pending receive(), so keep one pending while
+    # requests run. Whichever task ends first takes the other down with it.
+    tasks = [
+        asyncio.create_task(_read_messages(websocket, messages)),
+        asyncio.create_task(_serve_requests(websocket, messages)),
+    ]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for task in tasks:
+            task.cancel()
+        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+    for outcome in outcomes:
+        if isinstance(outcome, Exception) and not isinstance(outcome, WebSocketDisconnect):
+            raise outcome

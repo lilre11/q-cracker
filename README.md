@@ -38,7 +38,7 @@ The 12-qubit run recovers secret `2067` from digest `2228` alone. Simulating in 
 
 ### Noise destroys it, and you can measure how far off we are
 
-At their published error rates none of the modelled profiles leaves anything to measure: the final distribution is indistinguishable from uniform. The interesting question is therefore *how much better* hardware would have to be. Scaling every error rate by a multiplier and re-running an 8-qubit search (12 iterations, exact density matrix, uniform floor = 0.0039):
+At their published error rates none of the modelled profiles leaves anything to measure: the final distribution is indistinguishable from uniform. The interesting question is therefore *how much better* hardware would have to be. Scaling every error rate by a multiplier and re-running an 8-qubit search gives the highest P(secret) reached within 12 iterations (exact density matrix, uniform floor = 0.0039). Under noise that peak comes before iteration 12:
 
 | Error-rate multiplier | NISQ superconducting | Trapped ion |
 |---|---|---|
@@ -70,6 +70,7 @@ A fair warning about wall-clock time: simulating Grover is far *slower* than sim
 - The quantum "advantage" shown is in query count. In wall-clock terms the classical attacker wins, because the quantum side is being simulated.
 - Noise profiles are plausible models, not calibration data from a real device.
 - Maximum register is 16 qubits (65,536 candidates); noisy simulation is capped at 8.
+- The backend runs at most two simulations at once; further requests wait for a free slot.
 - Passwords longer than the register are truncated for simulation; the full-length figures shown are extrapolations computed in log space, not simulations.
 
 ## Quick start (Windows PowerShell)

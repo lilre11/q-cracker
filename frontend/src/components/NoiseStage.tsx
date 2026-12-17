@@ -7,6 +7,8 @@ interface NoiseStageProps {
   frame: CrackFrame | null;
   peakProbability: number;
   isRunning: boolean;
+  /** The run ended because of an error rather than the Stop button. */
+  interrupted: boolean;
   profileLabel: string;
   isNoisy: boolean;
   /** The slider's current value. */
@@ -27,6 +29,7 @@ function headline({
   frame,
   peakProbability,
   isRunning,
+  interrupted,
   isNoisy,
   runErrorScale,
   runProfileLabel,
@@ -63,7 +66,7 @@ function headline({
   }
   if (!frame.is_final) {
     return {
-      title: `Stopped. Peak so far ${peak}${at}`,
+      title: `${interrupted ? "Interrupted" : "Stopped"}. Peak so far ${peak}${at}`,
       detail: "The run ended before its last iteration.",
     };
   }

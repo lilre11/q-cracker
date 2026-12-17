@@ -14,13 +14,15 @@ const WS_URL =
   process.env.NEXT_PUBLIC_WS_URL ?? "ws://localhost:8000/ws/crack";
 const API_URL =
   process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+const HEALTH_RETRY_MS = 3000;
 
 export function useCrackSocket() {
   const wsRef = useRef<WebSocket | null>(null);
   const manualBufferRef = useRef<boolean>(false);
   const lastRequestRef = useRef<CrackRequest | null>(null);
+  /** A run or measurement is waiting for the backend. */
+  const busyRef = useRef(false);
 
-  const [wsStatus, setWsStatus] = useState<"connecting" | "open" | "closed">("closed");
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [frames, setFrames] = useState<CrackFrame[]>([]);
   const [currentFrame, setCurrentFrame] = useState<CrackFrame | null>(null);
@@ -33,63 +35,72 @@ export function useCrackSocket() {
   const [measurement, setMeasurement] = useState<MeasureResponse | null>(null);
   const [isMeasuring, setIsMeasuring] = useState(false);
 
+  // Ask until the backend answers: on load, and again after losing it.
   useEffect(() => {
+    if (health !== null) return;
     let active = true;
-    fetch(`${API_URL}/api/health`)
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: HealthResponse | null) => {
-        if (active && data) setHealth(data);
-      })
-      .catch(() => {
-        // Backend may not be up yet
-      });
+    const check = () =>
+      fetch(`${API_URL}/api/health`)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: HealthResponse | null) => {
+          if (active && data) setHealth(data);
+        })
+        .catch(() => {
+          // Backend is not up yet
+        });
+    check();
+    const timer = setInterval(check, HEALTH_RETRY_MS);
     return () => {
       active = false;
+      clearInterval(timer);
     };
-  }, []);
+  }, [health]);
 
-  const ensureSocket = useCallback((): Promise<WebSocket> => {
+  /**
+   * Open a new socket, replacing any current one. Every handler ignores a socket
+   * that has been replaced, so a late event can never touch the run after it.
+   */
+  const openSocket = useCallback((): Promise<WebSocket> => {
     return new Promise((resolve, reject) => {
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        resolve(wsRef.current);
-        return;
-      }
-      if (wsRef.current) {
-        wsRef.current.close();
-      }
-      setWsStatus("connecting");
+      wsRef.current?.close();
       const ws = new WebSocket(WS_URL);
       wsRef.current = ws;
+      const isCurrent = () => wsRef.current === ws;
 
-      ws.onopen = () => {
-        setWsStatus("open");
-        resolve(ws);
-      };
-      ws.onerror = () => {
-        setWsStatus("closed");
-        setIsRunning(false);
-        setError("WebSocket connection failed. Ensure FastAPI is running on port 8000.");
-        reject(new Error("WebSocket connection failed"));
-      };
+      ws.onopen = () => resolve(ws);
       ws.onclose = () => {
-        setWsStatus("closed");
+        reject(new Error("WebSocket closed"));
+        if (!isCurrent()) return;
+        // Not closed by us: the backend went away.
+        wsRef.current = null;
+        setHealth(null);
         setIsRunning(false);
         setIsMeasuring(false);
+        if (busyRef.current) {
+          busyRef.current = false;
+          setError(
+            "Lost the connection to the simulator. Check that the backend is running on port 8000, then try again."
+          );
+        }
       };
       ws.onmessage = (event) => {
+        if (!isCurrent()) return;
         const msg: CrackFrame | MeasureResponse | ErrorFrame = JSON.parse(event.data);
         if ("error" in msg) {
+          busyRef.current = false;
           setError(msg.error);
           setIsRunning(false);
           setIsMeasuring(false);
           return;
         }
         if ("type" in msg && msg.type === "measurement") {
+          busyRef.current = false;
           setMeasurement(msg);
           setIsMeasuring(false);
           return;
         }
         const frame = msg as CrackFrame;
+        if (frame.is_final) busyRef.current = false;
         if (manualBufferRef.current) {
           setManualFrames((prev) => {
             const next = [...prev, frame];
@@ -113,11 +124,14 @@ export function useCrackSocket() {
     });
   }, []);
 
-  useEffect(() => {
-    return () => {
-      wsRef.current?.close();
-    };
+  const closeSocket = useCallback(() => {
+    const ws = wsRef.current;
+    wsRef.current = null;
+    busyRef.current = false;
+    ws?.close();
   }, []);
+
+  useEffect(() => closeSocket, [closeSocket]);
 
   const startCrack = useCallback(
     async (req: CrackRequest, manualMode = false) => {
@@ -131,24 +145,24 @@ export function useCrackSocket() {
       manualBufferRef.current = manualMode;
       lastRequestRef.current = req;
       setIsRunning(true);
+      busyRef.current = true;
 
       try {
-        const ws = await ensureSocket();
+        // A fresh socket per run: closing the old one also cancels its simulation.
+        const ws = await openSocket();
         ws.send(JSON.stringify(req));
       } catch {
-        setIsRunning(false);
+        // The socket's onclose has already reported it.
       }
     },
-    [ensureSocket]
+    [openSocket]
   );
 
   const stopCrack = useCallback(() => {
-    wsRef.current?.close();
-    wsRef.current = null;
-    setWsStatus("closed");
+    closeSocket();
     setIsRunning(false);
     setIsMeasuring(false);
-  }, []);
+  }, [closeSocket]);
 
   const stepManual = useCallback(
     (delta: number) => {
@@ -182,18 +196,19 @@ export function useCrackSocket() {
       setError(null);
       setMeasurement(null);
       setIsMeasuring(true);
+      busyRef.current = true;
       try {
-        const ws = await ensureSocket();
+        const open = wsRef.current?.readyState === WebSocket.OPEN ? wsRef.current : null;
+        const ws = open ?? (await openSocket());
         ws.send(JSON.stringify(msg));
       } catch {
-        setIsMeasuring(false);
+        // The socket's onclose has already reported it.
       }
     },
-    [manualFrames, manualIndex, currentFrame, ensureSocket]
+    [manualFrames, manualIndex, currentFrame, openSocket]
   );
 
   return {
-    wsStatus,
     health,
     frames,
     currentFrame,
