@@ -94,3 +94,7 @@ npm run dev            # FastAPI on :8000, Next.js on :3000
 [1] M. Amy, O. Di Matteo, V. Gheorghiu, M. Mosca, A. Parent, J. Schanck, "Estimating the cost of generic quantum pre-image attacks on SHA-2 and SHA-3", SAC 2016. [arXiv:1603.09383](https://arxiv.org/abs/1603.09383) — SHA-256 pre-image circuit ≈ 2^153.8 surface-code cycles deep, ≈ 2^12.6 logical qubits, ≈ 2^128 queries.
 
 [2] L. K. Grover, "A fast quantum mechanical algorithm for database search", STOC 1996. [arXiv:quant-ph/9605043](https://arxiv.org/abs/quant-ph/9605043)
+
+## License
+
+[MIT](LICENSE)
